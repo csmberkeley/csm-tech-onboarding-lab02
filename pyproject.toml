@@ -1,0 +1,7 @@
+# Same formatter settings as csm_web
+[tool.isort]
+profile = "black"
+
+[tool.black]
+preview = true
+extend-exclude = "migrations"
