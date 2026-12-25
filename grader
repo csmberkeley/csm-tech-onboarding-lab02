@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""
+Lab 2 autograder.
+
+    python3 grader            # grade every problem
+    python3 grader -q 3       # grade one problem (repeat -q for more)
+    python3 grader -v         # show full failure output
+    python3 grader --list     # list problems, points, and files
+
+Each problem is graded by one pytest file in csm_web/scheduler/tests/lab/.
+A problem earns its points only when every test in its file passes.
+"""
+import argparse
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+DJANGO_ROOT = ROOT / "csm_web"
+TESTS = "scheduler/tests/lab"
+SRC = "csm_web/scheduler"
+OUT_DIR = ROOT / ".grader"
+TIMEOUT = 120  # seconds per problem
+
+PROBLEMS = [
+    {"id": "1", "title": "A new field and its migration", "points": 1,
+     "file": f"{SRC}/models.py", "test": f"{TESTS}/test_p1_description.py"},
+    {"id": "2", "title": "Model methods and queries", "points": 2,
+     "file": f"{SRC}/models.py", "test": f"{TESTS}/test_p2_models.py"},
+    {"id": "3", "title": "SectionSerializer", "points": 1,
+     "file": f"{SRC}/serializers.py", "test": f"{TESTS}/test_p3_serializers.py"},
+    {"id": "4", "title": "Course endpoints", "points": 2,
+     "file": f"{SRC}/views/course.py", "test": f"{TESTS}/test_p4_courses.py"},
+    {"id": "5", "title": "Editing a section", "points": 2,
+     "file": f"{SRC}/views/section.py", "test": f"{TESTS}/test_p5_update_section.py"},
+    {"id": "6", "title": "Enrolling and dropping", "points": 2,
+     "file": f"{SRC}/views/section.py, student.py", "test": f"{TESTS}/test_p6_enroll_drop.py"},
+]
+BY_ID = {p["id"]: p for p in PROBLEMS}
+
+GREEN, RED, DIM, BOLD, RESET = ("\033[32m", "\033[31m", "\033[2m", "\033[1m", "\033[0m") if sys.stdout.isatty() else ("",) * 5
+
+
+def find_python():
+    """Use the lab's virtual environment if there is one, even if it isn't activated."""
+    for candidate in (ROOT / ".venv/bin/python", ROOT / ".venv/Scripts/python.exe"):
+        if candidate.exists():
+            return str(candidate)
+    return sys.executable
+
+
+def run_pytest(python, problem):
+    """Run one problem's test file and return (passed, total, failures)."""
+    out = OUT_DIR / f"p{problem['id']}.xml"
+    out.unlink(missing_ok=True)
+    cmd = [python, "-m", "pytest", "-q", "--tb=short", f"--junitxml={out}", problem["test"]]
+    try:
+        proc = subprocess.run(cmd, cwd=DJANGO_ROOT, capture_output=True, text=True, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return 0, 0, [(f"Took longer than {TIMEOUT}s", "Do you have an infinite loop?", "")]
+    output = (proc.stdout + proc.stderr).strip()
+    if not out.exists():
+        # Django couldn't even start: usually a syntax or import error in your code
+        lines = [line for line in output.splitlines() if line.strip()]
+        return 0, 0, [("Django did not start (check for syntax errors)", lines[-1] if lines else "", output)]
+
+    passed, total, failures = 0, 0, []
+    for case in ET.parse(out).getroot().iter("testcase"):
+        total += 1
+        problems = case.findall("failure") + case.findall("error")
+        if not problems:
+            passed += 1
+            continue
+        details = problems[0].text or ""
+        summary = (problems[0].get("message") or "").split("\n")[0]
+        failures.append((case.get("name"), summary, details))
+    return passed, total, failures
+
+
+def main():
+    parser = argparse.ArgumentParser(description="CSM Tech Lab 2 autograder")
+    parser.add_argument("-q", "--question", action="append", help="problem to grade (repeatable)")
+    parser.add_argument("-v", "--verbose", action="store_true", help="show full failure output")
+    parser.add_argument("--list", action="store_true", help="list problems and exit")
+    args = parser.parse_args()
+
+    if args.list:
+        for p in PROBLEMS:
+            print(f"  {p['id']}. {p['title']} ({p['points']} pt)  {DIM}{p['file']}{RESET}")
+        return 0
+
+    python = find_python()
+    check = subprocess.run([python, "-c", "import django, rest_framework, djangorestframework_camel_case, pytest_django"],
+                           capture_output=True, check=False)
+    if check.returncode != 0:
+        print(f"{RED}The lab's Python packages aren't installed. From the repo root, run:{RESET}")
+        print("    python3 -m venv .venv\n    source .venv/bin/activate\n    pip install -r requirements.txt")
+        return 1
+
+    selected = PROBLEMS
+    if args.question:
+        unknown = [q for q in args.question if q not in BY_ID]
+        if unknown:
+            print(f"Unknown problem(s): {', '.join(unknown)}. Try --list.")
+            return 1
+        selected = [BY_ID[q] for q in args.question]
+
+    OUT_DIR.mkdir(exist_ok=True)
+    earned = 0
+    # each problem has its own in-memory test database, so they can safely run side by side
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(lambda p: run_pytest(python, p), selected))
+    for p, (passed, total, failures) in zip(selected, results):
+        print(f"{BOLD}Problem {p['id']}: {p['title']}{RESET} {DIM}({p['file']}){RESET}")
+        if total and passed == total:
+            earned += p["points"]
+            print(f"  {GREEN}✔ {passed}/{total} tests passed  +{p['points']}{RESET}\n")
+            continue
+        print(f"  {RED}✘ {passed}/{total} tests passed  +0{RESET}")
+        shown = failures if args.verbose else failures[:5]
+        for name, summary, details in shown:
+            print(f"    {RED}•{RESET} {name}")
+            if args.verbose:
+                print("\n".join("        " + line for line in (details or summary).splitlines()))
+            else:
+                print(f"      {DIM}{summary}{RESET}")
+        if len(failures) > len(shown):
+            print(f"    {DIM}...and {len(failures) - len(shown)} more (use -v to see everything){RESET}")
+        print()
+
+    possible = sum(p["points"] for p in selected)
+    color = GREEN if earned == possible else RED
+    print(f"{BOLD}Score: {color}{earned}/{possible}{RESET}")
+    return 0 if earned == possible else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
